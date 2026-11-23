@@ -382,3 +382,21 @@ fn context_flag_below_minimum_is_a_usage_error() {
     let output = run_str(&["--context=4", "a"], &sandbox.empty_bin_directory());
     assert!(!output.status.success());
 }
+
+#[test]
+fn show_whitespace_flag_marks_changed_whitespace() {
+    let sandbox = Sandbox::new("show-whitespace");
+    let old_file = sandbox.file("a.txt", "day, and x\n");
+    let new_file = sandbox.file("b.txt", "day  and x\n");
+    let output = run(
+        &[
+            &old_file,
+            &new_file,
+            Path::new("--display-only"),
+            Path::new("--show-whitespace"),
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "-day, and x\n+day· and x\n");
+}

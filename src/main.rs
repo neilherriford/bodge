@@ -1,10 +1,9 @@
 mod align;
-mod context;
 mod diff;
 mod patch;
+mod render;
 
 use clap::Parser;
-use colored::{Color, Colorize};
 use std::io::{IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 
@@ -32,10 +31,13 @@ struct Cli {
         long,
         value_name = "CHARACTERS",
         num_args = 0..=1,
-        value_parser = clap::value_parser!(u64).range(context::MINIMUM_CONTEXT_CHARACTERS..),
+        value_parser = clap::value_parser!(u64).range(render::MINIMUM_CONTEXT_CHARACTERS..),
         help = "Omit unchanged text farther than CHARACTERS (min 5, default 15) from each change"
     )]
     context: Option<Option<u64>>,
+
+    #[arg(long, help = "Show spaces as · and tabs as → inside changed text")]
+    show_whitespace: bool,
 
     #[arg(
         value_name = "FILE",
@@ -73,66 +75,6 @@ fn compare(old_text: &str, new_text: &str) -> String {
     result
 }
 
-const TAB_MARKER: &str = "\u{2192}   ";
-
-fn colorize_body(text: &str, color: Color) -> String {
-    let trimmed = text.trim_end();
-    let mut result = String::new();
-    let mut pending_text = String::new();
-
-    let flush = |pending_text: &mut String, result: &mut String| {
-        if !pending_text.is_empty() {
-            result.push_str(&pending_text.as_str().color(color).to_string());
-            pending_text.clear();
-        }
-    };
-
-    for character in trimmed.chars() {
-        if character == '\t' {
-            flush(&mut pending_text, &mut result);
-            result.push_str(&TAB_MARKER.on_red().to_string());
-        } else {
-            pending_text.push(character);
-        }
-    }
-    flush(&mut pending_text, &mut result);
-
-    let trailing_whitespace = &text[trimmed.len()..];
-    if !trailing_whitespace.is_empty() {
-        result.push_str(
-            &trailing_whitespace
-                .replace('\t', TAB_MARKER)
-                .on_red()
-                .to_string(),
-        );
-    }
-    result
-}
-
-fn colorize(output: &str) -> String {
-    let mut result = String::new();
-    for line in output.split_inclusive('\n') {
-        let (text, newline) = match line.strip_suffix('\n') {
-            Some(text) => (text, "\n"),
-            None => (line, ""),
-        };
-        let colored_line = if text.starts_with("+++") || text.starts_with("---") {
-            text.bold().to_string()
-        } else if text.starts_with("@@") {
-            text.cyan().to_string()
-        } else if let Some(removed_text) = text.strip_prefix('-') {
-            format!("{}{}", "-".red(), colorize_body(removed_text, Color::Red))
-        } else if let Some(added_text) = text.strip_prefix('+') {
-            format!("{}{}", "+".green(), colorize_body(added_text, Color::Green))
-        } else {
-            text.to_string()
-        };
-        result.push_str(&colored_line);
-        result.push_str(newline);
-    }
-    result
-}
-
 fn wants_color(plain: bool, is_terminal: bool, color_forced: bool) -> bool {
     !plain && (is_terminal || color_forced)
 }
@@ -153,27 +95,25 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let mut output = match cli.files.as_slice() {
+    let output = match cli.files.as_slice() {
         [patch_file] => patch::convert(&read_input(patch_file)?),
         [old_file, new_file] => compare(&read_input(old_file)?, &read_input(new_file)?),
         _ => unreachable!("clap enforces one or two files"),
     };
 
-    if let Some(requested_context) = cli.context {
-        let context_characters = requested_context.unwrap_or(context::DEFAULT_CONTEXT_CHARACTERS);
-        output = context::trim_context(&output, context_characters);
-    }
-
+    let options = render::Options {
+        context: cli
+            .context
+            .map(|requested| requested.unwrap_or(render::DEFAULT_CONTEXT_CHARACTERS)),
+        show_whitespace: cli.show_whitespace,
+    };
     let color_forced = std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| value != "0");
     let wants_color = wants_color(cli.plain, std::io::stdout().is_terminal(), color_forced);
-    if wants_color && colored::control::SHOULD_COLORIZE.should_colorize() {
-        print!("{}", colorize(&output));
-    } else {
-        print!("{output}");
-    }
+    let use_color = wants_color && colored::control::SHOULD_COLORIZE.should_colorize();
+    print!("{}", render::render(&output, &options, use_color));
 
     if !cli.display_only && !output.is_empty() {
-        match copy_to_clipboard(&output) {
+        match copy_to_clipboard(&render::render(&output, &options, false)) {
             Ok(()) => eprintln!("(copied to clipboard)"),
             Err(_) => eprintln!("(pbcopy unavailable; not copied)"),
         }
@@ -233,6 +173,14 @@ mod tests {
         assert!(!wants_color(true, true, false));
         assert!(!wants_color(true, true, true));
         assert!(!wants_color(true, false, true));
+    }
+
+    #[test]
+    fn show_whitespace_flag_defaults_to_off_and_can_go_anywhere() {
+        assert!(!Cli::try_parse_from(["bodge", "a"]).unwrap().show_whitespace);
+        let before = Cli::try_parse_from(["bodge", "--show-whitespace", "a"]).unwrap();
+        let after = Cli::try_parse_from(["bodge", "a", "--show-whitespace"]).unwrap();
+        assert!(before.show_whitespace && after.show_whitespace);
     }
 
     #[test]
@@ -328,65 +276,6 @@ mod tests {
         let new_text = "a completely new unrelated line\nalpha beta GAMMA delta epsilon\nzeta eta theta iota KAPPA\n";
         let output = compare(old_text, new_text);
         assert!(output.contains("+a completely new unrelated line\n-alpha beta gamma delta epsilon\n+alpha beta GAMMA delta epsilon\n"), "{output}");
-    }
-
-    static COLOR_OVERRIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn with_color_override<T>(enabled: bool, action: impl FnOnce() -> T) -> T {
-        let _guard = COLOR_OVERRIDE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        colored::control::set_override(enabled);
-        let result = action();
-        colored::control::unset_override();
-        result
-    }
-
-    fn with_colors_forced<T>(action: impl FnOnce() -> T) -> T {
-        with_color_override(true, action)
-    }
-
-    #[test]
-    fn colorize_colors_removed_and_added_lines() {
-        let result = with_colors_forced(|| colorize("-old\n+new\n"));
-        assert!(result.contains("\x1b[31mold\x1b[0m"), "{result:?}");
-        assert!(result.contains("\x1b[32mnew\x1b[0m"), "{result:?}");
-        assert!(result.ends_with('\n'));
-    }
-
-    #[test]
-    fn colorize_colors_hunk_and_file_headers() {
-        let result = with_colors_forced(|| colorize("--- a/f\n+++ b/f\n@@ -1 +1 @@\n"));
-        assert!(result.contains("\x1b[1m--- a/f\x1b[0m"), "{result:?}");
-        assert!(result.contains("\x1b[1m+++ b/f\x1b[0m"), "{result:?}");
-        assert!(result.contains("\x1b[36m@@ -1 +1 @@\x1b[0m"), "{result:?}");
-    }
-
-    #[test]
-    fn colorize_highlights_trailing_whitespace() {
-        let result = with_colors_forced(|| colorize("+word  \n"));
-        assert!(result.contains("\x1b[41m  \x1b[0m"), "{result:?}");
-    }
-
-    #[test]
-    fn colorize_highlights_tabs() {
-        let result = with_colors_forced(|| colorize("-a\tb\n"));
-        assert!(
-            result.contains(&format!("\x1b[41m{TAB_MARKER}\x1b[0m")),
-            "{result:?}"
-        );
-    }
-
-    #[test]
-    fn colorize_leaves_interior_spaces_unhighlighted() {
-        let result = with_colors_forced(|| colorize("+a    b\n"));
-        assert!(!result.contains("\x1b[41m"), "{result:?}");
-    }
-
-    #[test]
-    fn colorize_without_colors_returns_plain_text() {
-        let result = with_color_override(false, || colorize("-old\n+new\n"));
-        assert_eq!(result, "-old\n+new\n");
     }
 
     #[test]

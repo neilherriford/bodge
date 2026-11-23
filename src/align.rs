@@ -1,6 +1,6 @@
 use crate::diff::{Pair, change_blocks, pair_lines};
 
-fn tokens(text: &str) -> Vec<&str> {
+pub fn tokens(text: &str) -> Vec<&str> {
     let mut found = Vec::new();
     let mut token_start = 0;
     let mut previous_was_whitespace: Option<bool> = None;
@@ -37,7 +37,13 @@ pub fn align(old_line: &str, new_line: &str) -> (String, String) {
 
         let removed = old_tokens[block.old_start..block.old_end].concat();
         let added = new_tokens[block.new_start..block.new_end].concat();
-        let width = removed.chars().count().max(added.chars().count());
+        let is_whitespace_only_change =
+            removed.chars().all(char::is_whitespace) && added.chars().all(char::is_whitespace);
+        let width = if is_whitespace_only_change {
+            0
+        } else {
+            removed.chars().count().max(added.chars().count())
+        };
 
         old_aligned.push_str(&pad(&removed, width));
         new_aligned.push_str(&pad(&added, width));
@@ -110,6 +116,20 @@ mod tests {
         let (old_aligned, new_aligned) = align("one two three", "one 2 three");
         assert_eq!(old_aligned, "one two three");
         assert_eq!(new_aligned, "one 2   three");
+    }
+
+    #[test]
+    fn whitespace_only_change_is_not_padded_away() {
+        let (old_aligned, new_aligned) = align("Ruby,  Rust", "Ruby, Rust");
+        assert_eq!(old_aligned, "Ruby,  Rust");
+        assert_eq!(new_aligned, "Ruby, Rust");
+    }
+
+    #[test]
+    fn inserted_whitespace_is_not_padded_away() {
+        let (old_aligned, new_aligned) = align("a b", "a  b");
+        assert_eq!(old_aligned, "a b");
+        assert_eq!(new_aligned, "a  b");
     }
 
     #[test]
