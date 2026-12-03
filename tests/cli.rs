@@ -400,3 +400,179 @@ fn show_whitespace_flag_marks_changed_whitespace() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(stdout(&output), "-day, and x\n+day· and x\n");
 }
+
+const APPLY_PATCH: &str = "--- a/f.md\n+++ b/f.md\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n";
+
+#[test]
+fn apply_modifies_a_file() {
+    let sandbox = Sandbox::new("apply");
+    sandbox.file("f.md", "one\ntwo\nthree\n");
+    let patch_file = sandbox.file("x.patch", APPLY_PATCH);
+    let output = run(
+        &[
+            Path::new("apply"),
+            Path::new("-C"),
+            &sandbox.directory,
+            &patch_file,
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "patched f.md\n");
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("f.md")).unwrap(),
+        "one\nTWO\nthree\n"
+    );
+}
+
+#[test]
+fn apply_check_leaves_files_alone() {
+    let sandbox = Sandbox::new("apply-check");
+    sandbox.file("f.md", "one\ntwo\nthree\n");
+    let patch_file = sandbox.file("x.patch", APPLY_PATCH);
+    let output = run(
+        &[
+            Path::new("apply"),
+            Path::new("--check"),
+            Path::new("-C"),
+            &sandbox.directory,
+            &patch_file,
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "would patch f.md\n");
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("f.md")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+}
+
+#[test]
+fn apply_reverse_undoes_a_patch() {
+    let sandbox = Sandbox::new("apply-reverse");
+    sandbox.file("f.md", "one\nTWO\nthree\n");
+    let patch_file = sandbox.file("x.patch", APPLY_PATCH);
+    let output = run(
+        &[
+            Path::new("apply"),
+            Path::new("-R"),
+            Path::new("-C"),
+            &sandbox.directory,
+            &patch_file,
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("f.md")).unwrap(),
+        "one\ntwo\nthree\n"
+    );
+}
+
+#[test]
+fn apply_creates_a_missing_file() {
+    let sandbox = Sandbox::new("apply-create");
+    let patch_file = sandbox.file(
+        "x.patch",
+        "--- /dev/null\n+++ b/new.md\n@@ -0,0 +1 @@\n+hello\n",
+    );
+    let output = run(
+        &[
+            Path::new("apply"),
+            Path::new("-C"),
+            &sandbox.directory,
+            &patch_file,
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("new.md")).unwrap(),
+        "hello\n"
+    );
+}
+
+#[test]
+fn apply_failure_exits_nonzero_and_changes_nothing() {
+    let sandbox = Sandbox::new("apply-fail");
+    sandbox.file("f.md", "nothing\nlike\nit\n");
+    let patch_file = sandbox.file("x.patch", APPLY_PATCH);
+    let output = run(
+        &[
+            Path::new("apply"),
+            Path::new("-C"),
+            &sandbox.directory,
+            &patch_file,
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("f.md"), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("f.md")).unwrap(),
+        "nothing\nlike\nit\n"
+    );
+}
+
+#[test]
+fn apply_reads_a_patch_from_stdin() {
+    let sandbox = Sandbox::new("apply-stdin");
+    sandbox.file("f.md", "one\ntwo\nthree\n");
+    let mut child = Command::new(bin())
+        .args(["apply", "-C"])
+        .arg(&sandbox.directory)
+        .arg("-")
+        .env("PATH", sandbox.empty_bin_directory())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(APPLY_PATCH.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(sandbox.directory.join("f.md")).unwrap(),
+        "one\nTWO\nthree\n"
+    );
+}
+
+#[test]
+fn view_subcommand_matches_the_default_behavior() {
+    let sandbox = Sandbox::new("view-sub");
+    let patch_file = sandbox.file("x.patch", PATCH);
+    let implicit = run(
+        &[
+            &patch_file,
+            Path::new("--display-only"),
+            Path::new("--plain"),
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    let explicit = run(
+        &[
+            Path::new("view"),
+            &patch_file,
+            Path::new("--display-only"),
+            Path::new("--plain"),
+        ],
+        &sandbox.empty_bin_directory(),
+    );
+    assert!(explicit.status.success(), "{}", stderr(&explicit));
+    assert_eq!(stdout(&explicit), stdout(&implicit));
+}
+
+#[test]
+fn help_lists_the_subcommands() {
+    let sandbox = Sandbox::new("help-sub");
+    let output = run_str(&["--help"], &sandbox.empty_bin_directory());
+    let text = stdout(&output);
+    assert!(text.contains("view"), "{text}");
+    assert!(text.contains("apply"), "{text}");
+}

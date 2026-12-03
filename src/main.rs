@@ -1,9 +1,10 @@
 mod align;
+mod apply;
 mod diff;
 mod patch;
 mod render;
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand};
 use std::io::{IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 
@@ -17,10 +18,32 @@ Work alongside a robot editor to improve plaintext prose.  Have it
 communicate suggestions via git patch, then use this tool to make it
 a little more visible and clear what changes are being recommended.
 Groups like lines, and word changes spaced out so that the differences
-are clear.",
-    override_usage = "bodge [OPTIONS] <PATCH|->\n       bodge [OPTIONS] <OLD> <NEW>"
+are clear.
+
+With no subcommand, bodge behaves as `bodge view`.",
+    override_usage = "bodge [OPTIONS] <PATCH|->\n       bodge [OPTIONS] <OLD> <NEW>\n       bodge view [OPTIONS] <PATCH|->\n       bodge apply [OPTIONS] <PATCH|->",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Subcommands>,
+
+    #[command(flatten)]
+    view: ViewArguments,
+}
+
+#[derive(Subcommand)]
+enum Subcommands {
+    #[command(about = "Show a patch, or the difference between two files, word-aligned")]
+    View(ViewArguments),
+
+    #[command(about = "Apply a patch to files, creating files that do not exist")]
+    Apply(apply::ApplyArguments),
+}
+
+#[derive(Args, Clone)]
+struct ViewArguments {
     #[arg(long, help = "Print only; do not copy the output to the clipboard")]
     display_only: bool,
 
@@ -94,25 +117,29 @@ fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
     }
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    let output = match cli.files.as_slice() {
+fn view(arguments: ViewArguments) -> Result<(), String> {
+    let output = match arguments.files.as_slice() {
         [patch_file] => patch::convert(&read_input(patch_file)?),
         [old_file, new_file] => compare(&read_input(old_file)?, &read_input(new_file)?),
         _ => unreachable!("clap enforces one or two files"),
     };
 
     let options = render::Options {
-        context: cli
+        context: arguments
             .context
             .map(|requested| requested.unwrap_or(render::DEFAULT_CONTEXT_CHARACTERS)),
-        show_whitespace: cli.show_whitespace,
+        show_whitespace: arguments.show_whitespace,
     };
     let color_forced = std::env::var_os("CLICOLOR_FORCE").is_some_and(|value| value != "0");
-    let wants_color = wants_color(cli.plain, std::io::stdout().is_terminal(), color_forced);
+    let wants_color = wants_color(
+        arguments.plain,
+        std::io::stdout().is_terminal(),
+        color_forced,
+    );
     let use_color = wants_color && colored::control::SHOULD_COLORIZE.should_colorize();
     print!("{}", render::render(&output, &options, use_color));
 
-    if !cli.display_only && !output.is_empty() {
+    if !arguments.display_only && !output.is_empty() {
         match copy_to_clipboard(&render::render(&output, &options, false)) {
             Ok(()) => eprintln!("(copied to clipboard)"),
             Err(_) => eprintln!("(pbcopy unavailable; not copied)"),
@@ -120,6 +147,22 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn apply_patch(arguments: apply::ApplyArguments) -> Result<(), String> {
+    let patch_text = read_input(&arguments.patch)?;
+    for line in apply::execute(&patch_text, &arguments)? {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    match cli.command {
+        Some(Subcommands::View(arguments)) => view(arguments),
+        Some(Subcommands::Apply(arguments)) => apply_patch(arguments),
+        None => view(cli.view),
+    }
 }
 
 fn main() {
@@ -134,6 +177,24 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
 
+    fn parse_view<const N: usize>(arguments: [&str; N]) -> Result<ViewArguments, clap::Error> {
+        let cli = Cli::try_parse_from(arguments)?;
+        match cli.command {
+            Some(Subcommands::View(view_arguments)) => Ok(view_arguments),
+            Some(Subcommands::Apply(_)) => panic!("expected a view invocation"),
+            None => Ok(cli.view),
+        }
+    }
+
+    fn parse_apply<const N: usize>(
+        arguments: [&str; N],
+    ) -> Result<apply::ApplyArguments, clap::Error> {
+        match Cli::try_parse_from(arguments)?.command {
+            Some(Subcommands::Apply(apply_arguments)) => Ok(apply_arguments),
+            _ => panic!("expected an apply invocation"),
+        }
+    }
+
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
@@ -141,24 +202,16 @@ mod tests {
 
     #[test]
     fn parses_one_file() {
-        let cli = Cli::try_parse_from(["bodge", "a.patch"]).unwrap();
+        let cli = parse_view(["bodge", "a.patch"]).unwrap();
         assert_eq!(cli.files, vec!["a.patch"]);
         assert!(!cli.display_only);
     }
 
     #[test]
     fn plain_flag_defaults_to_off_and_can_go_anywhere() {
-        assert!(!Cli::try_parse_from(["bodge", "a"]).unwrap().plain);
-        assert!(
-            Cli::try_parse_from(["bodge", "--plain", "a"])
-                .unwrap()
-                .plain
-        );
-        assert!(
-            Cli::try_parse_from(["bodge", "a", "--plain"])
-                .unwrap()
-                .plain
-        );
+        assert!(!parse_view(["bodge", "a"]).unwrap().plain);
+        assert!(parse_view(["bodge", "--plain", "a"]).unwrap().plain);
+        assert!(parse_view(["bodge", "a", "--plain"]).unwrap().plain);
     }
 
     #[test]
@@ -177,81 +230,149 @@ mod tests {
 
     #[test]
     fn show_whitespace_flag_defaults_to_off_and_can_go_anywhere() {
-        assert!(!Cli::try_parse_from(["bodge", "a"]).unwrap().show_whitespace);
-        let before = Cli::try_parse_from(["bodge", "--show-whitespace", "a"]).unwrap();
-        let after = Cli::try_parse_from(["bodge", "a", "--show-whitespace"]).unwrap();
+        assert!(!parse_view(["bodge", "a"]).unwrap().show_whitespace);
+        let before = parse_view(["bodge", "--show-whitespace", "a"]).unwrap();
+        let after = parse_view(["bodge", "a", "--show-whitespace"]).unwrap();
         assert!(before.show_whitespace && after.show_whitespace);
     }
 
     #[test]
     fn context_defaults_to_off() {
-        assert_eq!(Cli::try_parse_from(["bodge", "a"]).unwrap().context, None);
+        assert_eq!(parse_view(["bodge", "a"]).unwrap().context, None);
     }
 
     #[test]
     fn bare_context_flag_uses_the_default_of_fifteen() {
-        let cli = Cli::try_parse_from(["bodge", "a", "--context"]).unwrap();
+        let cli = parse_view(["bodge", "a", "--context"]).unwrap();
         assert_eq!(cli.context, Some(None));
         assert_eq!(cli.files, vec!["a"]);
     }
 
     #[test]
     fn context_flag_takes_a_number() {
-        let spaced = Cli::try_parse_from(["bodge", "--context", "20", "a"]).unwrap();
-        let joined = Cli::try_parse_from(["bodge", "--context=20", "a"]).unwrap();
+        let spaced = parse_view(["bodge", "--context", "20", "a"]).unwrap();
+        let joined = parse_view(["bodge", "--context=20", "a"]).unwrap();
         assert_eq!(spaced.context, Some(Some(20)));
         assert_eq!(joined.context, Some(Some(20)));
     }
 
     #[test]
     fn context_flag_accepts_the_minimum_of_five() {
-        let cli = Cli::try_parse_from(["bodge", "--context", "5", "a"]).unwrap();
+        let cli = parse_view(["bodge", "--context", "5", "a"]).unwrap();
         assert_eq!(cli.context, Some(Some(5)));
     }
 
     #[test]
     fn context_flag_rejects_values_below_five() {
-        assert!(Cli::try_parse_from(["bodge", "--context", "4", "a"]).is_err());
-        assert!(Cli::try_parse_from(["bodge", "--context", "0", "a"]).is_err());
+        assert!(parse_view(["bodge", "--context", "4", "a"]).is_err());
+        assert!(parse_view(["bodge", "--context", "0", "a"]).is_err());
     }
 
     #[test]
     fn context_flag_rejects_non_numbers() {
-        assert!(Cli::try_parse_from(["bodge", "--context=lots", "a"]).is_err());
+        assert!(parse_view(["bodge", "--context=lots", "a"]).is_err());
+    }
+
+    #[test]
+    fn explicit_view_subcommand_matches_the_default() {
+        let explicit = parse_view(["bodge", "view", "--context=20", "a"]).unwrap();
+        let implicit = parse_view(["bodge", "--context=20", "a"]).unwrap();
+        assert_eq!(explicit.context, implicit.context);
+        assert_eq!(explicit.files, implicit.files);
+    }
+
+    #[test]
+    fn view_subcommand_takes_two_files_and_flags() {
+        let view_arguments = parse_view(["bodge", "view", "--plain", "a", "b"]).unwrap();
+        assert!(view_arguments.plain);
+        assert_eq!(view_arguments.files, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn view_subcommand_requires_a_file() {
+        assert!(parse_view(["bodge", "view"]).is_err());
+    }
+
+    #[test]
+    fn apply_subcommand_defaults() {
+        let apply_arguments = parse_apply(["bodge", "apply", "p.diff"]).unwrap();
+        assert_eq!(apply_arguments.patch, "p.diff");
+        assert_eq!(apply_arguments.strip, 1);
+        assert!(!apply_arguments.check && !apply_arguments.reverse);
+        assert!(apply_arguments.directory.is_none());
+    }
+
+    #[test]
+    fn apply_subcommand_parses_all_options() {
+        let apply_arguments = parse_apply([
+            "bodge",
+            "apply",
+            "-p",
+            "0",
+            "--dry-run",
+            "-R",
+            "-C",
+            "/tmp",
+            "p.diff",
+        ])
+        .unwrap();
+        assert_eq!(apply_arguments.strip, 0);
+        assert!(apply_arguments.check && apply_arguments.reverse);
+        assert_eq!(
+            apply_arguments.directory,
+            Some(std::path::PathBuf::from("/tmp"))
+        );
+    }
+
+    #[test]
+    fn apply_check_flag_has_a_dry_run_alias() {
+        let long = parse_apply(["bodge", "apply", "--check", "p"]).unwrap();
+        let alias = parse_apply(["bodge", "apply", "--dry-run", "p"]).unwrap();
+        assert!(long.check && alias.check);
+    }
+
+    #[test]
+    fn apply_requires_a_patch() {
+        assert!(Cli::try_parse_from(["bodge", "apply"]).is_err());
+    }
+
+    #[test]
+    fn apply_rejects_view_flags() {
+        assert!(Cli::try_parse_from(["bodge", "apply", "--context", "p"]).is_err());
     }
 
     #[test]
     fn parses_two_files() {
-        let cli = Cli::try_parse_from(["bodge", "a", "b"]).unwrap();
+        let cli = parse_view(["bodge", "a", "b"]).unwrap();
         assert_eq!(cli.files, vec!["a", "b"]);
     }
 
     #[test]
     fn parses_dash_as_stdin_file() {
-        let cli = Cli::try_parse_from(["bodge", "-"]).unwrap();
+        let cli = parse_view(["bodge", "-"]).unwrap();
         assert_eq!(cli.files, vec!["-"]);
     }
 
     #[test]
     fn display_only_flag_can_go_anywhere() {
-        let flag_first = Cli::try_parse_from(["bodge", "--display-only", "a"]).unwrap();
-        let flag_last = Cli::try_parse_from(["bodge", "a", "--display-only"]).unwrap();
+        let flag_first = parse_view(["bodge", "--display-only", "a"]).unwrap();
+        let flag_last = parse_view(["bodge", "a", "--display-only"]).unwrap();
         assert!(flag_first.display_only && flag_last.display_only);
     }
 
     #[test]
     fn rejects_no_files() {
-        assert!(Cli::try_parse_from(["bodge"]).is_err());
+        assert!(parse_view(["bodge"]).is_err());
     }
 
     #[test]
     fn rejects_three_files() {
-        assert!(Cli::try_parse_from(["bodge", "a", "b", "c"]).is_err());
+        assert!(parse_view(["bodge", "a", "b", "c"]).is_err());
     }
 
     #[test]
     fn rejects_unknown_flag() {
-        assert!(Cli::try_parse_from(["bodge", "--nope", "a"]).is_err());
+        assert!(parse_view(["bodge", "--nope", "a"]).is_err());
     }
 
     #[test]

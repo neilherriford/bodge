@@ -86,52 +86,50 @@ word:
 ## Usage
 
 ```
-bodge OLD NEW           compare two files
-bodge PATCH             convert a unified diff (diff -u, git diff)
-git diff | bodge -      same, from stdin
+bodge view OLD NEW          compare two files
+bodge view PATCH            show a unified diff (diff -u, git diff)
+git diff | bodge view -     same, from stdin
+bodge PATCH                 same as `bodge view PATCH` (view is the default)
+bodge apply PATCH           apply a patch to files
 ```
 
-Output is printed and also copied to the clipboard with `pbcopy`. 
+### view
 
-## Arguments
+Output is printed and also copied to the clipboard with `pbcopy`.
+Pass `--display-only` to skip the clipboard.
 
-`--display-only`
-Strip the clipboard
+Output is colored like a diff when printed to a terminal (tabs and trailing
+whitespace are highlighted). Pass `--context [CHARACTERS]` to omit unchanged
+text farther than that many characters (minimum 5, default 15) from a change
+on each changed line, marked with `…`. Use `--context=20` or put a bare
+`--context` after the files. Pass `--show-whitespace` to show spaces as `·` and
+tabs as `→` inside changed text (alignment padding is left alone). In color
+mode, changed characters get a background and unchanged text is dimmed; stray
+tabs and trailing whitespace are yellow. Pass `--plain` to disable color;
+`NO_COLOR` is also honored.
 
-`--context [CHARACTERS]`
-Shows up to `CHARACTERS` number of similar characters around the diff
-to keep, the rest are elided with an ellipsis.  Example at 15 chars:
+### apply
 
-```diff
---- a/sample.markdown
-+++ b/sample.markdown
-@@ -1,20 +1,20 @@
--CHAPTER I.
-+CHAPTER I, DUDE.
--==========
-+================
--The Period
-+The Vibe
------------
-+--------
--It was the best         of times, it was the worst      of times, it w…
-+It was the most tubular of times, it was the most bogus of times, it w…
--wisdom,      it was the age of       foolishness, i…
-+wisdom, bro, it was the age of total foolishness, i…
--…s the epoch of incredulity,  it was the sea…
-+…s the epoch of like, no way, it was the sea…
--short,       the period was…
-+short, dude, the period was…
--…omparison only.
-+…omparison only. Gnarly.
--…hrone of France.          In both countr…
-+…hrone of France, totally. In both countr…
--…ettled for ever.
-+…ettled for ever, like, forever.
+```
+bodge apply [-p N] [--check|--dry-run] [-R|--reverse] [-C DIR] PATCH|-
 ```
 
-`--plain`
-Do not display in color.  The env. variable `NO_COLOR` is also honored.
+Applies a unified diff or `git diff` patch to the files it names. Hunks are
+located by their context, so line numbers may have drifted. Files the patch
+creates (`--- /dev/null`) are created, including missing directories. Several
+files in one patch are supported.
+
+- `-p N` strips N leading path components from file names (default 1, so
+  `a/f.md` becomes `f.md`).
+- `--check` (alias `--dry-run`) reports what would change and writes nothing.
+- `-R` / `--reverse` undoes a patch.
+- `-C DIR` resolves file names relative to DIR.
+
+Nothing is written unless every hunk of every file applies. Files are replaced
+atomically (written to a temporary file, then renamed), keeping their
+permissions. Paths that are absolute or contain `..` are refused. Binary
+patches are not supported. Exit status is 0 on success, 1 when the patch cannot
+be applied, and 2 for a usage error.
 
 ## Build
 
